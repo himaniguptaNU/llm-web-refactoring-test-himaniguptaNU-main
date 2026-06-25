@@ -3,6 +3,7 @@
 	"tasks": {
 		"build": {
 			"dependsOn": ["^build"],
+			"inputs": ["src/**", "package.json", "tsconfig.json"],
 			"outputs": ["dist/**", ".output/**", ".vinxi/**", ".tanstack/**", "generated/**"]
 		},
 		"dev": {
@@ -10,17 +11,21 @@
 			"persistent": true
 		},
 		"lint": {
-			"dependsOn": ["^build"]
+			"dependsOn": ["^build"],
+			"inputs": ["src/**", "*.json", "biome.json"]
 		},
 		"typecheck": {
-			"dependsOn": ["^build"]
+			"dependsOn": ["^build"],
+			"inputs": ["src/**", "tsconfig.json"]
 		},
 		"test": {
 			"dependsOn": ["^build"],
+			"inputs": ["src/**", "tests/**"],
 			"outputs": ["coverage/**"]
 		},
 		"test:unit": {
 			"dependsOn": ["^build"],
+			"inputs": ["src/**", "tests/**"],
 			"outputs": ["coverage/**"]
 		},
 		"test:integration": {
@@ -30,6 +35,7 @@
 			"dependsOn": ["build"]
 		},
 		"proto:generate": {
+			"inputs": ["protos/**"],
 			"outputs": ["generated/**"]
 		},
 		"db:generate": {},

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  ci:
+    name: Check, Lint, Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # Install all workspace dependencies
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Proto generation must happen before typecheck/build
+      # because generated types are imported by services
+      - name: Generate protocol buffers
+        run: pnpm proto:generate
+
+      # Fail fast: type errors are caught before tests run
+      - name: Type check
+        run: pnpm typecheck
+
+      # Lint — runs after typecheck so generated types exist
+      - name: Lint
+        run: pnpm lint
+
+      # Unit tests only in CI — E2E tests require running services
+      - name: Unit tests
+        run: pnpm test:unit
+        env:
+          # Required by auth.ts — must match minimum 32-char constraint
+          GRPC_JWT_SECRET: ci-test-secret-for-jwt-signing-min32chars
+          DATABASE_URL: ":memory:"
