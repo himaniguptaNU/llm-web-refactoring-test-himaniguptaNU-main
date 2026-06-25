@@ -1,7 +1,24 @@
 import type { GrpcSessionPayload } from "@chirp/shared-types";
 import jwt from "jsonwebtoken";
 
-const JWT_SECRET = process.env.GRPC_JWT_SECRET || "chirp-grpc-jwt-secret-key-at-least-32-chars";
+/**
+ * VULNERABILITY FIXED: The previous code fell back to a hardcoded secret:
+ *   "chirp-grpc-jwt-secret-key-at-least-32-chars"
+ *
+ * Anyone with access to the source code (employees, contractors, leaked repo)
+ * could forge valid session tokens for any userId/role — including admin.
+ * This is a critical authentication bypass vulnerability.
+ *
+ * Fix: require the secret from environment. Fail fast at startup if missing
+ * so the problem is caught in CI/deployment, not in production.
+ */
+const JWT_SECRET = process.env.GRPC_JWT_SECRET;
+if (!JWT_SECRET) {
+	throw new Error(
+		"GRPC_JWT_SECRET environment variable is required. " +
+			"Generate one with: openssl rand -hex 32",
+	);
+}
 
 export interface AuthContext {
 	userId: string;
@@ -14,13 +31,13 @@ export interface AuthContext {
  */
 export function validateSessionToken(token: string): AuthContext {
 	try {
-		const decoded = jwt.verify(token, JWT_SECRET) as GrpcSessionPayload;
+		const decoded = jwt.verify(token, JWT_SECRET as string) as GrpcSessionPayload;
 		return {
 			userId: decoded.userId,
 			username: decoded.username,
 			role: decoded.role,
 		};
-	} catch (error) {
+	} catch (_error) {
 		throw new Error("Invalid or expired session token");
 	}
 }
@@ -38,7 +55,7 @@ export function createSessionToken(
 			username: context.username,
 			role: context.role,
 		},
-		JWT_SECRET,
+		JWT_SECRET as string,
 		{ expiresIn: expiresInSeconds },
 	);
 }
