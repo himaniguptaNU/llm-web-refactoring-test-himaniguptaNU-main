@@ -1,9 +1,10 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { db, schema } from "../db";
+import { getPostCountsBatch } from "./feed.service";
 import { processMentions } from "./mentions.service";
 import { generateId } from "./utils";
 
-const { posts, users, likes, comments } = schema;
+const { posts, users } = schema;
 
 export interface CreatePostInput {
 	content: string;
@@ -19,37 +20,7 @@ export interface UpdatePostInput {
 export interface GetPostsOptions {
 	limit?: number;
 	offset?: number;
-	userId?: string; // For checking if liked
-}
-
-async function getPostCounts(postId: string, userId?: string) {
-	const likesResult = await db
-		.select({ count: sql<number>`count(*)` })
-		.from(likes)
-		.where(eq(likes.postId, postId))
-		.get();
-
-	const commentsResult = await db
-		.select({ count: sql<number>`count(*)` })
-		.from(comments)
-		.where(eq(comments.postId, postId))
-		.get();
-
-	let isLiked = false;
-	if (userId) {
-		const likeStatus = await db
-			.select()
-			.from(likes)
-			.where(and(eq(likes.postId, postId), eq(likes.userId, userId)))
-			.get();
-		isLiked = !!likeStatus;
-	}
-
-	return {
-		likeCount: likesResult?.count || 0,
-		commentCount: commentsResult?.count || 0,
-		isLiked,
-	};
+	userId?: string;
 }
 
 export async function createPost(input: CreatePostInput) {
@@ -68,7 +39,6 @@ export async function createPost(input: CreatePostInput) {
 		authorId: input.authorId,
 	});
 
-	// Process mentions and create notifications
 	await processMentions(input.content, input.authorId, postId);
 
 	return { postId };
@@ -97,12 +67,11 @@ export async function getPost(postId: string, userId?: string) {
 		throw new Error("Post not found");
 	}
 
-	const counts = await getPostCounts(postId, userId);
+	// Single post: still use batch util for consistency and to avoid duplicate logic
+	const countsMap = await getPostCountsBatch([postId], userId);
+	const counts = countsMap.get(postId) ?? { likeCount: 0, commentCount: 0, isLiked: false };
 
-	return {
-		...post,
-		...counts,
-	};
+	return { ...post, ...counts };
 }
 
 export async function updatePost(input: UpdatePostInput) {
@@ -124,7 +93,6 @@ export async function updatePost(input: UpdatePostInput) {
 		throw new Error("You can only edit your own posts");
 	}
 
-	// Check edit window (5 minutes)
 	const now = Date.now();
 	const postTime = post.createdAt.getTime();
 	if (now - postTime > 300000) {
@@ -133,10 +101,7 @@ export async function updatePost(input: UpdatePostInput) {
 
 	await db
 		.update(posts)
-		.set({
-			content: input.content,
-			updatedAt: new Date(),
-		})
+		.set({ content: input.content, updatedAt: new Date() })
 		.where(eq(posts.id, input.postId));
 
 	return { success: true };
@@ -181,14 +146,16 @@ export async function getPosts(options: GetPostsOptions = {}) {
 		.limit(limit)
 		.offset(offset);
 
-	const postsWithCounts = await Promise.all(
-		result.map(async (post) => {
-			const counts = await getPostCounts(post.id, options.userId);
-			return { ...post, ...counts };
-		}),
+	// Batch: replaces 3N queries with 3 queries
+	const countsMap = await getPostCountsBatch(
+		result.map((p) => p.id),
+		options.userId,
 	);
 
-	return postsWithCounts;
+	return result.map((post) => ({
+		...post,
+		...(countsMap.get(post.id) ?? { likeCount: 0, commentCount: 0, isLiked: false }),
+	}));
 }
 
 export async function getUserPosts(username: string, userId?: string) {
@@ -216,12 +183,14 @@ export async function getUserPosts(username: string, userId?: string) {
 		.where(eq(posts.authorId, user.id))
 		.orderBy(desc(posts.createdAt));
 
-	const postsWithCounts = await Promise.all(
-		result.map(async (post) => {
-			const counts = await getPostCounts(post.id, userId);
-			return { ...post, ...counts };
-		}),
+	// Batch: replaces 3N queries with 3 queries
+	const countsMap = await getPostCountsBatch(
+		result.map((p) => p.id),
+		userId,
 	);
 
-	return postsWithCounts;
+	return result.map((post) => ({
+		...post,
+		...(countsMap.get(post.id) ?? { likeCount: 0, commentCount: 0, isLiked: false }),
+	}));
 }

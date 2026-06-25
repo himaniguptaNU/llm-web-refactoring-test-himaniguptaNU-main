@@ -9,34 +9,64 @@ interface FeedOptions {
 	userId?: string;
 }
 
-async function getPostCounts(postId: string, userId?: string) {
-	const likesResult = await db
-		.select({ count: sql<number>`count(*)` })
-		.from(likes)
-		.where(eq(likes.postId, postId))
-		.get();
+/**
+ * Fetch like counts, comment counts, and isLiked status for a batch of
+ * post IDs using 3 queries total, regardless of how many posts are fetched.
+ *
+ * ANTI-PATTERN FIXED: The previous getPostCounts() was called once per post
+ * inside Promise.all(), issuing 3 queries × N posts = 3N+1 total queries.
+ * For a feed of 10 posts: 31 queries. For 20 posts: 61 queries.
+ *
+ * This utility replaces that with:
+ *   - 1 query for all like counts (GROUP BY post_id)
+ *   - 1 query for all comment counts (GROUP BY post_id)
+ *   - 1 query for user's liked posts (if authenticated)
+ * Total: always 3 queries regardless of feed size.
+ *
+ * Export this as a shared utility so other services (posts, bookmarks)
+ * can use the same pattern and the N+1 cannot be reintroduced.
+ */
+export async function getPostCountsBatch(
+	postIds: string[],
+	userId?: string,
+): Promise<Map<string, { likeCount: number; commentCount: number; isLiked: boolean }>> {
+	if (postIds.length === 0) return new Map();
 
-	const commentsResult = await db
-		.select({ count: sql<number>`count(*)` })
-		.from(comments)
-		.where(eq(comments.postId, postId))
-		.get();
-
-	let isLiked = false;
-	if (userId) {
-		const likeStatus = await db
-			.select()
+	const [likeCounts, commentCounts, userLikes] = await Promise.all([
+		db
+			.select({ postId: likes.postId, count: sql<number>`count(*)` })
 			.from(likes)
-			.where(and(eq(likes.postId, postId), eq(likes.userId, userId)))
-			.get();
-		isLiked = !!likeStatus;
-	}
+			.where(inArray(likes.postId, postIds))
+			.groupBy(likes.postId),
 
-	return {
-		likeCount: likesResult?.count || 0,
-		commentCount: commentsResult?.count || 0,
-		isLiked,
-	};
+		db
+			.select({ postId: comments.postId, count: sql<number>`count(*)` })
+			.from(comments)
+			.where(inArray(comments.postId, postIds))
+			.groupBy(comments.postId),
+
+		userId
+			? db
+					.select({ postId: likes.postId })
+					.from(likes)
+					.where(and(inArray(likes.postId, postIds), eq(likes.userId, userId)))
+			: Promise.resolve([]),
+	]);
+
+	const likedSet = new Set((userLikes as { postId: string | null }[]).map((r) => r.postId));
+	const likeMap = new Map(likeCounts.map((r) => [r.postId, Number(r.count)]));
+	const commentMap = new Map(commentCounts.map((r) => [r.postId, Number(r.count)]));
+
+	return new Map(
+		postIds.map((id) => [
+			id,
+			{
+				likeCount: likeMap.get(id) ?? 0,
+				commentCount: commentMap.get(id) ?? 0,
+				isLiked: likedSet.has(id),
+			},
+		]),
+	);
 }
 
 export async function getHomeFeed(userId: string, options: FeedOptions = {}) {
@@ -51,7 +81,7 @@ export async function getHomeFeed(userId: string, options: FeedOptions = {}) {
 
 	const followingIds = following.map((f) => f.followingId);
 
-	// Include the user's own posts as well
+	// Include the user's own posts
 	const userIds = [...followingIds, userId];
 
 	if (userIds.length === 0) {
@@ -78,14 +108,16 @@ export async function getHomeFeed(userId: string, options: FeedOptions = {}) {
 		.limit(limit)
 		.offset(offset);
 
-	const postsWithCounts = await Promise.all(
-		result.map(async (post) => {
-			const counts = await getPostCounts(post.id, userId);
-			return { ...post, ...counts };
-		}),
+	// Batch fetch all counts in 3 queries instead of 3×N
+	const countsMap = await getPostCountsBatch(
+		result.map((p) => p.id),
+		userId,
 	);
 
-	return postsWithCounts;
+	return result.map((post) => ({
+		...post,
+		...(countsMap.get(post.id) ?? { likeCount: 0, commentCount: 0, isLiked: false }),
+	}));
 }
 
 export async function getExploreFeed(options: FeedOptions = {}) {
@@ -111,12 +143,14 @@ export async function getExploreFeed(options: FeedOptions = {}) {
 		.limit(limit)
 		.offset(offset);
 
-	const postsWithCounts = await Promise.all(
-		result.map(async (post) => {
-			const counts = await getPostCounts(post.id, options.userId);
-			return { ...post, ...counts };
-		}),
+	// Batch fetch all counts in 3 queries instead of 3×N
+	const countsMap = await getPostCountsBatch(
+		result.map((p) => p.id),
+		options.userId,
 	);
 
-	return postsWithCounts;
+	return result.map((post) => ({
+		...post,
+		...(countsMap.get(post.id) ?? { likeCount: 0, commentCount: 0, isLiked: false }),
+	}));
 }

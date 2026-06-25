@@ -1,8 +1,9 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db, schema } from "../db";
+import { getPostCountsBatch } from "./feed.service";
 import { generateId } from "./utils";
 
-const { bookmarks, posts, users, likes } = schema;
+const { bookmarks, posts, users } = schema;
 
 /**
  * Toggle bookmark for a post (create if not exists, delete if exists)
@@ -23,11 +24,9 @@ export async function toggleBookmark(postId: string, userId: string) {
 		.get();
 
 	if (existingBookmark) {
-		// Remove bookmark
 		await db.delete(bookmarks).where(eq(bookmarks.id, existingBookmark.id));
 		return { bookmarked: false };
 	} else {
-		// Add bookmark
 		await db.insert(bookmarks).values({
 			id: generateId(),
 			postId,
@@ -51,7 +50,22 @@ export async function getBookmarkStatus(postId: string, userId: string) {
 }
 
 /**
- * Get all bookmarked posts for a user with pagination
+ * Get all bookmarked posts for a user with pagination.
+ *
+ * ANTI-PATTERN FIXED: The previous implementation fetched each post
+ * individually inside a loop:
+ *
+ *   for each bookmark:
+ *     SELECT post + author  (1 query)
+ *     SELECT like count     (1 query)
+ *     SELECT comment count  (1 query)
+ *     SELECT is liked       (1 query)
+ *   → 4N queries for N bookmarks (40 queries for 10 bookmarks)
+ *
+ * Fixed approach:
+ *   1 JOIN query for all posts + authors
+ *   3 batch queries for counts (via getPostCountsBatch)
+ *   → Always 4 queries regardless of page size.
  */
 export async function getBookmarkedPosts(
 	userId: string,
@@ -59,78 +73,38 @@ export async function getBookmarkedPosts(
 	limit = 20,
 	offset = 0,
 ) {
-	// Get bookmarked post IDs
-	const bookmarkedPosts = await db
+	// Single JOIN query replaces the per-post fetch loop
+	const results = await db
 		.select({
-			postId: bookmarks.postId,
-			bookmarkedAt: bookmarks.createdAt,
+			id: posts.id,
+			content: posts.content,
+			createdAt: posts.createdAt,
+			updatedAt: posts.updatedAt,
+			author: {
+				id: users.id,
+				username: users.username,
+				displayName: users.displayName,
+				avatarUrl: users.avatarUrl,
+			},
 		})
 		.from(bookmarks)
+		.innerJoin(posts, eq(bookmarks.postId, posts.id))
+		.leftJoin(users, eq(posts.authorId, users.id))
 		.where(eq(bookmarks.userId, userId))
 		.orderBy(desc(bookmarks.createdAt))
 		.limit(limit)
 		.offset(offset);
 
-	if (bookmarkedPosts.length === 0) {
-		return [];
-	}
+	if (results.length === 0) return [];
 
-	// Get full post details
-	const postsWithDetails = await Promise.all(
-		bookmarkedPosts.map(async (bookmark) => {
-			const post = await db
-				.select({
-					id: posts.id,
-					content: posts.content,
-					createdAt: posts.createdAt,
-					updatedAt: posts.updatedAt,
-					author: {
-						id: users.id,
-						username: users.username,
-						displayName: users.displayName,
-						avatarUrl: users.avatarUrl,
-					},
-				})
-				.from(posts)
-				.leftJoin(users, eq(posts.authorId, users.id))
-				.where(eq(posts.id, bookmark.postId))
-				.get();
-
-			if (!post) return null;
-
-			// Get like count
-			const likeCountResult = await db
-				.select({ count: sql<number>`count(*)` })
-				.from(likes)
-				.where(eq(likes.postId, post.id))
-				.get();
-
-			// Get comment count
-			const commentCountResult = await db
-				.select({ count: sql<number>`count(*)` })
-				.from(schema.comments)
-				.where(eq(schema.comments.postId, post.id))
-				.get();
-
-			// Check if requester liked this post
-			let isLiked = false;
-			if (requesterId) {
-				const likeStatus = await db
-					.select()
-					.from(likes)
-					.where(and(eq(likes.postId, post.id), eq(likes.userId, requesterId)))
-					.get();
-				isLiked = !!likeStatus;
-			}
-
-			return {
-				...post,
-				likeCount: likeCountResult?.count || 0,
-				commentCount: commentCountResult?.count || 0,
-				isLiked,
-			};
-		}),
+	// Batch fetch counts — reuses the same utility as feed/posts services
+	const countsMap = await getPostCountsBatch(
+		results.map((r) => r.id),
+		requesterId,
 	);
 
-	return postsWithDetails.filter((p) => p !== null);
+	return results.map((post) => ({
+		...post,
+		...(countsMap.get(post.id) ?? { likeCount: 0, commentCount: 0, isLiked: false }),
+	}));
 }
